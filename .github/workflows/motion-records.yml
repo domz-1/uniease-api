@@ -26,6 +26,10 @@ on:
         description: "Optional hard cap per clip in seconds (0 = unlimited, e.g. 15 for ultra-fast)"
         required: false
         default: "0"
+      force_redownload:
+        description: "Set to true to ignore history and re-download already sent clips"
+        required: false
+        default: "false"
 
 jobs:
   fetch-motion-records:
@@ -60,6 +64,9 @@ jobs:
           UNIEASE_STREAM_INDEX: ${{ inputs.stream_index || '1' }}
           UNIEASE_TRIM_TAIL_SEC: ${{ inputs.trim_tail_sec || '45' }}
           UNIEASE_MAX_CLIP_SEC: ${{ inputs.max_clip_sec || '0' }}
+          UNIEASE_FORCE_REDOWNLOAD: ${{ inputs.force_redownload || 'false' }}
+          STATE_GIST_ID: ${{ secrets.STATE_GIST_ID }}
+          STATE_GIST_TOKEN: ${{ secrets.STATE_GIST_TOKEN }}
           UNIEASE_TZ_OFFSET_HOURS: "2"
           OUTPUT_DIR: ./downloads
         run: bun run start

@@ -18,6 +18,9 @@ const TZ_OFFSET_HOURS = Number(process.env.UNIEASE_TZ_OFFSET_HOURS || "2"); // A
 const TRIM_TAIL_SEC = Number(process.env.UNIEASE_TRIM_TAIL_SEC || "45");
 const MIN_CLIP_SEC = Number(process.env.UNIEASE_MIN_CLIP_SEC || "15");
 const MAX_CLIP_SEC = Number(process.env.UNIEASE_MAX_CLIP_SEC || "0");
+const FORCE_REDOWNLOAD = (process.env.UNIEASE_FORCE_REDOWNLOAD || "false").toLowerCase() === "true";
+const STATE_GIST_ID = process.env.STATE_GIST_ID || "";
+const STATE_GIST_TOKEN = process.env.STATE_GIST_TOKEN || "";
 const MAX_CHUNK_BYTES = 40 * 1024 * 1024; // Safely below Telegram's 50MB Bot API limit
 
 const CAMERA_NAMES: Record<number, string> = {
@@ -85,6 +88,66 @@ const MENU_BUTTON: InlineKeyboard = {
 const RUNNING_BUTTONS: InlineKeyboard = {
   inline_keyboard: [[{ text: "🛑 إيقاف التحميل", callback_data: "cancel" }]],
 };
+
+interface SentState {
+  clips: Record<string, number>;
+}
+
+function makeClipKey(ch: number, seg: RecordSegment): string {
+  return `${ch}:${seg.startTime}:${seg.endTime}`;
+}
+
+async function loadSentState(): Promise<SentState> {
+  if (!STATE_GIST_ID || !STATE_GIST_TOKEN) return { clips: {} };
+  try {
+    const res = await fetch(`https://api.github.com/gists/${STATE_GIST_ID}`, {
+      headers: {
+        Authorization: `Bearer ${STATE_GIST_TOKEN}`,
+        Accept: "application/vnd.github+json",
+      },
+    });
+    if (!res.ok) return { clips: {} };
+    const data = (await res.json()) as { files?: { "sent_clips.json"?: { content?: string } } };
+    const raw = data.files?.["sent_clips.json"]?.content;
+    if (!raw) return { clips: {} };
+    const parsed = JSON.parse(raw) as SentState;
+    return { clips: parsed?.clips || {} };
+  } catch (err) {
+    console.warn("Could not load sent state from Gist:", err);
+    return { clips: {} };
+  }
+}
+
+async function saveSentState(state: SentState): Promise<void> {
+  if (!STATE_GIST_ID || !STATE_GIST_TOKEN) return;
+  try {
+    // Prune entries older than 30 days to keep state compact
+    const cutoff = Math.floor(Date.now() / 1000) - 30 * 86400;
+    const pruned: Record<string, number> = {};
+    for (const [k, ts] of Object.entries(state.clips)) {
+      if (ts >= cutoff) pruned[k] = ts;
+    }
+    state.clips = pruned;
+
+    await fetch(`https://api.github.com/gists/${STATE_GIST_ID}`, {
+      method: "PATCH",
+      headers: {
+        Authorization: `Bearer ${STATE_GIST_TOKEN}`,
+        Accept: "application/vnd.github+json",
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        files: {
+          "sent_clips.json": {
+            content: JSON.stringify(state),
+          },
+        },
+      }),
+    });
+  } catch (err) {
+    console.warn("Could not save sent state to Gist:", err);
+  }
+}
 
 function computeDownloadEnd(seg: RecordSegment): number {
   const rawDur = Math.max(1, seg.endTime - seg.startTime);
@@ -364,8 +427,11 @@ async function main() {
   mkdirSync(rawDir, { recursive: true });
   mkdirSync(mergedDir, { recursive: true });
 
+  const sentState = await loadSentState();
   const specs: ClipSpec[] = [];
   const countsByChannel: Record<number, number> = {};
+  let totalFoundAll = 0;
+  let totalSkipped = 0;
   let totalRawSec = 0;
   let totalTrimmedSec = 0;
 
@@ -378,10 +444,18 @@ async function main() {
       token
     );
     const motionSegs = (recRes.data?.recordList || []).filter((r) => r.recordType === 2);
-    countsByChannel[ch] = motionSegs.length;
-    console.log(`   Camera ${ch}: ${motionSegs.length} motion clips found.`);
+    totalFoundAll += motionSegs.length;
 
-    motionSegs.forEach((seg, idx) => {
+    const newSegs = FORCE_REDOWNLOAD
+      ? motionSegs
+      : motionSegs.filter((seg) => !sentState.clips[makeClipKey(ch, seg)]);
+
+    const skippedCh = motionSegs.length - newSegs.length;
+    totalSkipped += skippedCh;
+    countsByChannel[ch] = newSegs.length;
+    console.log(`   Camera ${ch}: ${motionSegs.length} found, ${skippedCh} already sent (skipped), ${newSegs.length} new.`);
+
+    newSegs.forEach((seg, idx) => {
       const dlEnd = computeDownloadEnd(seg);
       totalRawSec += seg.endTime - seg.startTime;
       totalTrimmedSec += dlEnd - seg.startTime;
@@ -394,9 +468,32 @@ async function main() {
 
   if (specs.length === 0) {
     const names = CHANNELS.map(getCameraName).join(" و ");
-    await sendTelegramMessage(`📹 <b>ملخص الحركة (${dateLabel})</b>\nمفيش أي حركة اتسجلت على (${names}).`, {
-      replyMarkup: MENU_BUTTON,
-    });
+    if (totalSkipped > 0) {
+      await sendTelegramMessage(
+        [
+          `✅ <b>كل تسجيلات يوم ${dateLabel} وصلتك بالفعل!</b>`,
+          `📹 الكاميرات: ${names}`,
+          `⏭ تم تخطي <b>${totalSkipped}</b> لقطة سبق إرسالها — مفيش أي حركة جديدة لحد دلوقتي.`,
+        ].join("\n"),
+        {
+          replyMarkup: {
+            inline_keyboard: [
+              [
+                {
+                  text: "♻️ إعادة تحميل اليوم بالكامل (بدون تخطي)",
+                  callback_data: `frun:${dateLabel}:${CHANNELS.join(",")}:${TRIM_TAIL_SEC}:${MAX_CLIP_SEC}`,
+                },
+              ],
+              [{ text: "📋 القائمة الرئيسية", callback_data: "menu" }],
+            ],
+          },
+        }
+      );
+    } else {
+      await sendTelegramMessage(`📹 <b>ملخص الحركة (${dateLabel})</b>\nمفيش أي حركة اتسجلت على (${names}).`, {
+        replyMarkup: MENU_BUTTON,
+      });
+    }
     return;
   }
 
@@ -404,18 +501,22 @@ async function main() {
     throw new Error("p2p-downloader binary or UNIEASE_DEVICE_PASSWORD is missing.");
   }
 
-  const camSummaryLine = CHANNELS.map((ch) => `📹 ${getCameraName(ch)}: <b>${countsByChannel[ch] || 0}</b> لقطة`).join(" | ");
+  const camSummaryLine = CHANNELS.map((ch) => `📹 ${getCameraName(ch)}: <b>${countsByChannel[ch] || 0}</b> لقطة جديدة`).join(" | ");
+  const skipLine = totalSkipped > 0 ? `⏭ تم تخطي <b>${totalSkipped}</b> لقطة اتبعتت قبل كده` : "";
   const trimNote = `⚡ اختصار الفراغ: ${(totalRawSec / 60).toFixed(0)} دقيقة ← <b>${(totalTrimmedSec / 60).toFixed(0)} دقيقة</b>`;
 
   const statusMsgId = await sendTelegramMessage(
     [
       `⏳ <b>جاري تحميل وإرسال تسجيلات يوم ${dateLabel}</b>`,
       camSummaryLine,
+      skipLine,
       trimNote,
       "",
       `<code>${renderProgressBar(0, specs.length)}</code>`,
       `📥 تم تحميل: <b>0 / ${specs.length}</b> لقطة | 📤 مرسل: <b>0</b> فيديو`,
-    ].join("\n"),
+    ]
+      .filter(Boolean)
+      .join("\n"),
     { replyMarkup: RUNNING_BUTTONS }
   );
 
@@ -466,6 +567,13 @@ async function main() {
       const videoMsgId = await sendTelegramVideo(mergedPath, caption.trim(), totalSec, MENU_BUTTON);
       if (videoMsgId) {
         totalVideosSent++;
+        // Record all clips in this chunk as sent in private Gist immediately!
+        const nowUnix = Math.floor(Date.now() / 1000);
+        for (const clip of chunk) {
+          sentState.clips[makeClipKey(clip.channel, clip.seg)] = nowUnix;
+        }
+        await saveSentState(sentState);
+
         // If there are overflow lines, send them as a DIRECT REPLY to the video so Telegram STILL makes timestamps clickable!
         if (overflowLines.length > 0) {
           let msgBuf = `⏱ <b>تكملة تايم لاين ${camName} (جزء ${partNum}):</b>\n`;

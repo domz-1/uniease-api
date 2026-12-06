@@ -252,7 +252,8 @@ export default async function handler(req: any, res: any) {
     } else if (data.startsWith("mode:")) {
       const [, dateIso, channels] = data.split(":");
       await editOrSend(buildModeMenu(dateIso, channels));
-    } else if (data.startsWith("run:")) {
+    } else if (data.startsWith("run:") || data.startsWith("frun:")) {
+      const isForce = data.startsWith("frun:");
       const [, dateIso, channels, trimTail, maxClip] = data.split(":");
       const dispatch = await ghApi(`/actions/workflows/${WORKFLOW_FILE}/dispatches`, "POST", {
         ref: "master",
@@ -262,17 +263,19 @@ export default async function handler(req: any, res: any) {
           stream_index: "1",
           trim_tail_sec: trimTail,
           max_clip_sec: maxClip,
+          force_redownload: isForce ? "true" : "false",
         },
       });
 
       if (dispatch.ok) {
         await editOrSend({
           text: [
-            "🚀 <b>تم بدء السحب على GitHub Cloud بنجاح!</b>",
+            isForce ? "♻️ <b>تم بدء إعادة تحميل اليوم بالكامل على GitHub Cloud!</b>" : "🚀 <b>تم بدء السحب على GitHub Cloud بنجاح!</b>",
             "",
             `📅 <b>اليوم:</b> <code>${dateIso}</code>`,
             `📹 <b>الكاميرا:</b> ${formatChannelLabel(channels)}`,
             `⚙️ <b>الوضع:</b> ${formatModeLabel(trimTail, maxClip)}`,
+            isForce ? "🔄 تخطي السابق: <b>معطّل (إعادة تحميل الكل)</b>" : "⏭ تخطي السابق: <b>مفعّل (الجديد فقط)</b>",
             "",
             "⏳ خلال ~30 ثانية هيظهرلك شريط التقدم (Progress Bar) والفيديوهات هتوصل أول بأول بالتايم لاين القابل للضغط.",
           ].join("\n"),
