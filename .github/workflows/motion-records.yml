@@ -15,9 +15,17 @@ on:
         required: false
         default: "1,2"
       stream_index:
-        description: "Stream quality: 1 = Sub-stream (saves ~75% data), 0 = Main-stream (HD)"
+        description: "Stream quality: 1 = Sub-stream (if recorded), 0 = Main-stream"
         required: false
         default: "1"
+      trim_tail_sec:
+        description: "Trim empty post-record seconds from end of each clip (default 45)"
+        required: false
+        default: "45"
+      max_clip_sec:
+        description: "Optional hard cap per clip in seconds (0 = unlimited, e.g. 15 for ultra-fast)"
+        required: false
+        default: "0"
 
 jobs:
   fetch-motion-records:
@@ -50,6 +58,8 @@ jobs:
           UNIEASE_TARGET_DATE: ${{ inputs.target_date || '' }}
           UNIEASE_CHANNELS: ${{ inputs.channels || '1,2' }}
           UNIEASE_STREAM_INDEX: ${{ inputs.stream_index || '1' }}
+          UNIEASE_TRIM_TAIL_SEC: ${{ inputs.trim_tail_sec || '45' }}
+          UNIEASE_MAX_CLIP_SEC: ${{ inputs.max_clip_sec || '0' }}
           UNIEASE_TZ_OFFSET_HOURS: "2"
           OUTPUT_DIR: ./downloads
         run: bun run start

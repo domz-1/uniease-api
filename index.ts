@@ -15,7 +15,10 @@ const CHANNELS = (process.env.UNIEASE_CHANNELS || "1,2")
   .filter((c) => Number.isFinite(c) && c > 0);
 const TARGET_DATE_INPUT = (process.env.UNIEASE_TARGET_DATE || "").trim();
 const TZ_OFFSET_HOURS = Number(process.env.UNIEASE_TZ_OFFSET_HOURS || "2"); // Africa/Cairo = UTC+2
-const MAX_CHUNK_BYTES = 44 * 1024 * 1024; // Keep safely below Telegram's 50MB Bot API limit
+const TRIM_TAIL_SEC = Number(process.env.UNIEASE_TRIM_TAIL_SEC || "45"); // Trim empty XVR post-record tail
+const MIN_CLIP_SEC = Number(process.env.UNIEASE_MIN_CLIP_SEC || "15");
+const MAX_CLIP_SEC = Number(process.env.UNIEASE_MAX_CLIP_SEC || "0"); // 0 = no cap
+const MAX_CHUNK_BYTES = 40 * 1024 * 1024; // Flush & send to Telegram as soon as chunk hits ~40MB (under 50MB limit)
 
 const CAMERA_NAMES: Record<number, string> = {
   1: "البوابة",
@@ -57,6 +60,14 @@ interface RecordSegment {
   endTime: number;
 }
 
+interface ClipSpec {
+  channel: number;
+  seg: RecordSegment;
+  dlEnd: number;
+  outFile: string;
+  arg: string;
+}
+
 interface ClipItem {
   channel: number;
   seg: RecordSegment;
@@ -65,12 +76,20 @@ interface ClipItem {
   durationSec: number;
 }
 
+function computeDownloadEnd(seg: RecordSegment): number {
+  const rawDur = Math.max(1, seg.endTime - seg.startTime);
+  let effectiveDur = TRIM_TAIL_SEC > 0 ? Math.max(MIN_CLIP_SEC, rawDur - TRIM_TAIL_SEC) : rawDur;
+  if (MAX_CLIP_SEC > 0) {
+    effectiveDur = Math.min(effectiveDur, MAX_CLIP_SEC);
+  }
+  return Math.min(seg.endTime, seg.startTime + effectiveDur);
+}
+
 function getTargetDateWindow(): { dateLabel: string; startTime: number; endTime: number } {
   const offsetMs = TZ_OFFSET_HOURS * 3600 * 1000;
   let dateLabel = TARGET_DATE_INPUT;
 
   if (!dateLabel) {
-    // Default: yesterday in local timezone (Cairo UTC+2)
     const nowLocal = new Date(Date.now() + offsetMs);
     nowLocal.setUTCDate(nowLocal.getUTCDate() - 1);
     dateLabel = nowLocal.toISOString().slice(0, 10);
@@ -103,6 +122,15 @@ function formatOffset(secFloat: number): string {
   return `${String(m).padStart(2, "0")}:${String(s).padStart(2, "0")}`;
 }
 
+function renderProgressBar(done: number, total: number, width = 16): string {
+  const safeTotal = Math.max(1, total);
+  const ratio = Math.min(1, Math.max(0, done / safeTotal));
+  const filled = Math.round(ratio * width);
+  const empty = width - filled;
+  const pct = Math.round(ratio * 100);
+  return `[${"█".repeat(filled)}${"░".repeat(empty)}] ${pct}%`;
+}
+
 async function apiPost<T>(baseUrl: string, path: string, body: Record<string, unknown>, token?: string): Promise<T> {
   const headers: Record<string, string> = { "Content-Type": "application/json" };
   if (token) headers["Authorization"] = token;
@@ -117,15 +145,6 @@ async function apiPost<T>(baseUrl: string, path: string, body: Record<string, un
     throw new Error(`API ${path} failed (${res.status}): ${await res.text()}`);
   }
   return res.json() as Promise<T>;
-}
-
-function renderProgressBar(done: number, total: number, width = 16): string {
-  const safeTotal = Math.max(1, total);
-  const ratio = Math.min(1, Math.max(0, done / safeTotal));
-  const filled = Math.round(ratio * width);
-  const empty = width - filled;
-  const pct = Math.round(ratio * 100);
-  return `[${"█".repeat(filled)}${"░".repeat(empty)}] ${pct}%`;
 }
 
 async function sendTelegramMessage(text: string): Promise<number | null> {
@@ -160,7 +179,6 @@ async function editTelegramMessage(messageId: number | null, text: string): Prom
     }),
   });
   if (!res.ok) {
-    // Ignore harmless "message is not modified" responses
     const errText = await res.text();
     if (!errText.includes("message is not modified")) {
       console.warn(`Telegram editMessageText failed: ${errText}`);
@@ -197,24 +215,6 @@ async function probeDuration(filePath: string, fallbackSec: number): Promise<num
   await proc.exited;
   const parsed = Number.parseFloat(out.trim());
   return Number.isFinite(parsed) && parsed > 0 ? parsed : fallbackSec;
-}
-
-function chunkClipsBySize(clips: ClipItem[], maxBytes: number): ClipItem[][] {
-  const chunks: ClipItem[][] = [];
-  let current: ClipItem[] = [];
-  let currentBytes = 0;
-
-  for (const clip of clips) {
-    if (current.length > 0 && currentBytes + clip.sizeBytes > maxBytes) {
-      chunks.push(current);
-      current = [];
-      currentBytes = 0;
-    }
-    current.push(clip);
-    currentBytes += clip.sizeBytes;
-  }
-  if (current.length > 0) chunks.push(current);
-  return chunks;
 }
 
 async function mergeChunkWithChapters(
@@ -281,7 +281,9 @@ async function main() {
   const passwordMd5 = createHash("md5").update(PASSWORD!).digest("hex");
   const { dateLabel, startTime, endTime } = getTargetDateWindow();
 
-  console.log(`=== UniEase Daily Motion Merge | Date: ${dateLabel} (UTC+${TZ_OFFSET_HOURS}) | Channels: ${CHANNELS.join(", ")} ===`);
+  console.log(
+    `=== UniEase Fast Daily Motion Sync | Date: ${dateLabel} (UTC+${TZ_OFFSET_HOURS}) | Channels: ${CHANNELS.join(", ")} | TrimTail: ${TRIM_TAIL_SEC}s | MaxClip: ${MAX_CLIP_SEC}s ===`
+  );
 
   console.log("1. Logging in to UniEase / EZCloud...");
   const authRes = await apiPost<LoginResponse>(
@@ -317,8 +319,10 @@ async function main() {
   mkdirSync(rawDir, { recursive: true });
   mkdirSync(mergedDir, { recursive: true });
 
-  const specs: Array<{ channel: number; seg: RecordSegment; outFile: string; arg: string }> = [];
+  const specs: ClipSpec[] = [];
   const countsByChannel: Record<number, number> = {};
+  let totalRawSec = 0;
+  let totalTrimmedSec = 0;
 
   for (const ch of CHANNELS) {
     console.log(`3. Querying motion records for Camera ${ch} (${getCameraName(ch)}) on ${dateLabel}...`);
@@ -333,10 +337,17 @@ async function main() {
     console.log(`   Camera ${ch}: ${motionSegs.length} motion clips found.`);
 
     motionSegs.forEach((seg, idx) => {
-      const outFile = join(rawDir, `ch${ch}_${String(idx + 1).padStart(3, "0")}_${seg.startTime}-${seg.endTime}.mp4`);
-      specs.push({ channel: ch, seg, outFile, arg: `${ch}:${seg.startTime}:${seg.endTime}:${outFile}` });
+      const dlEnd = computeDownloadEnd(seg);
+      totalRawSec += seg.endTime - seg.startTime;
+      totalTrimmedSec += dlEnd - seg.startTime;
+      const outFile = join(rawDir, `ch${ch}_${String(idx + 1).padStart(3, "0")}_${seg.startTime}-${dlEnd}.mp4`);
+      specs.push({ channel: ch, seg, dlEnd, outFile, arg: `${ch}:${seg.startTime}:${dlEnd}:${outFile}` });
     });
   }
+
+  console.log(
+    `   Smart Trim reduced total video from ${(totalRawSec / 60).toFixed(1)}m -> ${(totalTrimmedSec / 60).toFixed(1)}m!`
+  );
 
   if (specs.length === 0) {
     const names = CHANNELS.map(getCameraName).join(" و ");
@@ -349,17 +360,82 @@ async function main() {
   }
 
   const camSummaryLine = CHANNELS.map((ch) => `📹 ${getCameraName(ch)}: <b>${countsByChannel[ch] || 0}</b> لقطة`).join(" | ");
+  const trimNote = `⚡ تم اختصار الفراغ: ${(totalRawSec / 60).toFixed(0)} دقيقة ← <b>${(totalTrimmedSec / 60).toFixed(0)} دقيقة</b>`;
+
   const statusMsgId = await sendTelegramMessage(
     [
-      `⏳ <b>جاري تحميل فيديوهات الحركة ليوم ${dateLabel}</b>`,
+      `⏳ <b>جاري تحميل وإرسال فيديوهات الحركة ليوم ${dateLabel}</b>`,
       camSummaryLine,
+      trimNote,
       "",
       `<code>${renderProgressBar(0, specs.length)}</code>`,
-      `📥 تم تحميل: <b>0 / ${specs.length}</b> لقطة`,
+      `📥 تم تحميل: <b>0 / ${specs.length}</b> لقطة | 📤 تم إرسال: <b>0</b> فيديو`,
     ].join("\n")
   );
 
-  console.log(`4. Downloading ${specs.length} total motion clips via Uniview P2P SDK...`);
+  // Streaming upload queue: merges and sends chunks to Telegram in chronological order while downloads keep running!
+  let uploadChain: Promise<void> = Promise.resolve();
+  let totalVideosSent = 0;
+  const partCounterByChannel: Record<number, number> = {};
+  const pendingByChannel: Record<number, { clips: ClipItem[]; bytes: number }> = {};
+
+  function enqueueFlushChannel(ch: number) {
+    const bucket = pendingByChannel[ch];
+    if (!bucket || bucket.clips.length === 0) return;
+
+    const chunk = bucket.clips.slice();
+    bucket.clips = [];
+    bucket.bytes = 0;
+
+    partCounterByChannel[ch] = (partCounterByChannel[ch] || 0) + 1;
+    const partNum = partCounterByChannel[ch];
+    const camName = getCameraName(ch);
+
+    uploadChain = uploadChain.then(async () => {
+      const mergedPath = join(mergedDir, `camera${ch}_${dateLabel}_part${partNum}.mp4`);
+      console.log(`   [STREAM-MERGE] Merging كاميرا ${camName} (جزء ${partNum}, ${chunk.length} clips)...`);
+      const { ok, timelineLines, totalSec } = await mergeChunkWithChapters(chunk, rawDir, mergedPath);
+      if (!ok) {
+        console.warn(`   [STREAM-MERGE] Failed merging Camera ${ch} part ${partNum}`);
+        return;
+      }
+
+      const header = [
+        `📹 <b>كاميرا ${camName} — ملخص الحركة (جزء ${partNum})</b>`,
+        `📅 اليوم: <b>${dateLabel}</b> | 🎬 ${chunk.length} لقطة | ⏱ المدة: ${formatOffset(totalSec)}`,
+        "",
+        "<b>⏱ التايم لاين (اضغط على التوقيت للانتقال مباشرة):</b>",
+      ].join("\n");
+
+      const fullCaption = `${header}\n${timelineLines.join("\n")}`;
+
+      if (fullCaption.length <= 1024) {
+        const sent = await sendTelegramVideo(mergedPath, fullCaption);
+        if (sent) totalVideosSent++;
+      } else {
+        const shortCaption = [
+          `📹 <b>كاميرا ${camName} — ملخص الحركة (جزء ${partNum})</b>`,
+          `📅 اليوم: <b>${dateLabel}</b> | 🎬 ${chunk.length} لقطة | ⏱ المدة: ${formatOffset(totalSec)}`,
+          "⬇️ التايم لاين الكامل في الرسالة اللي بعدها",
+        ].join("\n");
+        const sent = await sendTelegramVideo(mergedPath, shortCaption);
+        if (sent) totalVideosSent++;
+
+        let msgBuf = `⏱ <b>تايم لاين كاميرا ${camName} (${dateLabel} — جزء ${partNum}):</b>\n`;
+        for (const line of timelineLines) {
+          if (msgBuf.length + line.length + 2 > 3900) {
+            await sendTelegramMessage(msgBuf);
+            msgBuf = "";
+          }
+          msgBuf += line + "\n";
+        }
+        if (msgBuf.trim()) await sendTelegramMessage(msgBuf);
+      }
+      console.log(`   [STREAM-SEND] Sent كاميرا ${camName} part ${partNum} to Telegram!`);
+    });
+  }
+
+  console.log(`4. Downloading ${specs.length} trimmed motion clips via Uniview P2P SDK (streaming to Telegram)...`);
   const dlProc = Bun.spawn(
     [
       "./p2p-downloader",
@@ -382,6 +458,7 @@ async function main() {
 
   let lastEditAt = 0;
   let downloadedOk = 0;
+  let activeChannel = 0;
   const reader = dlProc.stdout.getReader();
   const decoder = new TextDecoder();
   let lineBuffer = "";
@@ -400,10 +477,35 @@ async function main() {
         const total = Number(parts[2] || specs.length);
         const ch = Number(parts[3] || "0");
         const status = parts[4]?.trim();
-        if (status === "ok") downloadedOk++;
+        const spec = specs[current - 1];
+
+        // If we switched from previous camera to a new camera, flush previous camera's remaining clips immediately!
+        if (activeChannel !== 0 && activeChannel !== ch) {
+          enqueueFlushChannel(activeChannel);
+        }
+        activeChannel = ch;
+
+        if (status === "ok" && spec && existsSync(spec.outFile) && statSync(spec.outFile).size > 1024) {
+          downloadedOk++;
+          const sizeBytes = statSync(spec.outFile).size;
+          const dur = await probeDuration(spec.outFile, spec.dlEnd - spec.seg.startTime);
+
+          if (!pendingByChannel[ch]) pendingByChannel[ch] = { clips: [], bytes: 0 };
+          if (pendingByChannel[ch].clips.length > 0 && pendingByChannel[ch].bytes + sizeBytes > MAX_CHUNK_BYTES) {
+            enqueueFlushChannel(ch);
+          }
+          pendingByChannel[ch].clips.push({
+            channel: ch,
+            seg: spec.seg,
+            filePath: spec.outFile,
+            sizeBytes,
+            durationSec: dur,
+          });
+          pendingByChannel[ch].bytes += sizeBytes;
+        }
 
         const bar = renderProgressBar(current, total);
-        console.log(`   ${bar} (${current}/${total}) | كاميرا ${getCameraName(ch)} [${status}]`);
+        console.log(`   ${bar} (${current}/${total}) | كاميرا ${getCameraName(ch)} [${status}] | مرسل: ${totalVideosSent}`);
 
         const now = Date.now();
         if (current === total || now - lastEditAt >= 3500) {
@@ -411,11 +513,13 @@ async function main() {
           await editTelegramMessage(
             statusMsgId,
             [
-              `⏳ <b>جاري تحميل فيديوهات الحركة ليوم ${dateLabel}</b>`,
+              `⏳ <b>جاري تحميل وإرسال فيديوهات الحركة ليوم ${dateLabel}</b>`,
               camSummaryLine,
+              trimNote,
               "",
               `<code>${bar}</code>`,
               `📥 تم تحميل: <b>${current} / ${total}</b> لقطة (نجح: ${downloadedOk})`,
+              `📤 تم إرسال حتى الآن: <b>${totalVideosSent}</b> فيديو مدمج`,
               ch > 0 ? `🎥 الكاميرا الحالية: <b>${getCameraName(ch)}</b>` : "",
             ]
               .filter(Boolean)
@@ -429,103 +533,29 @@ async function main() {
   }
   await dlProc.exited;
 
+  // Flush all remaining buffered clips for every camera
+  for (const ch of CHANNELS) {
+    enqueueFlushChannel(ch);
+  }
+
   await editTelegramMessage(
     statusMsgId,
     [
-      `🎬 <b>تم التحميل (${downloadedOk}/${specs.length}) — جاري دمج الفيديوهات وتجهيز التايم لاين ليوم ${dateLabel}...</b>`,
+      `📤 <b>خلص التحميل (${downloadedOk}/${specs.length}) — جاري رفع آخر الأجزاء لتليجرام ليوم ${dateLabel}...</b>`,
       camSummaryLine,
-      "",
       `<code>${renderProgressBar(specs.length, specs.length)}</code>`,
     ].join("\n")
   );
 
-  console.log("5. Merging clips per camera with chapter timelines & sending to Telegram...");
-  let totalVideosSent = 0;
-  for (const ch of CHANNELS) {
-    const camName = getCameraName(ch);
-    const chSpecs = specs.filter((s) => s.channel === ch && existsSync(s.outFile) && statSync(s.outFile).size > 1024);
-    if (chSpecs.length === 0) {
-      await sendTelegramMessage(`📹 <b>كاميرا ${camName} (${dateLabel})</b>\nمفيش فيديوهات حركة متسجلة في اليوم ده.`);
-      continue;
-    }
-
-    const clips: ClipItem[] = [];
-    for (const item of chSpecs) {
-      const dur = await probeDuration(item.outFile, item.seg.endTime - item.seg.startTime);
-      clips.push({
-        channel: ch,
-        seg: item.seg,
-        filePath: item.outFile,
-        sizeBytes: statSync(item.outFile).size,
-        durationSec: dur,
-      });
-    }
-
-    const chunks = chunkClipsBySize(clips, MAX_CHUNK_BYTES);
-    console.log(`   Camera ${ch} (${camName}): ${clips.length} clips -> ${chunks.length} merged video part(s).`);
-
-    for (let p = 0; p < chunks.length; p++) {
-      const chunk = chunks[p];
-      const partSuffix = chunks.length > 1 ? `_part${p + 1}` : "";
-      const mergedPath = join(mergedDir, `camera${ch}_${dateLabel}${partSuffix}.mp4`);
-
-      const { ok, timelineLines, totalSec } = await mergeChunkWithChapters(chunk, rawDir, mergedPath);
-      if (!ok) {
-        console.warn(`   Failed to merge Camera ${ch} part ${p + 1}`);
-        continue;
-      }
-
-      const partLabel = chunks.length > 1 ? ` (جزء ${p + 1} من ${chunks.length})` : "";
-      await editTelegramMessage(
-        statusMsgId,
-        [
-          `📤 <b>جاري إرسال الفيديوهات ليوم ${dateLabel}...</b>`,
-          camSummaryLine,
-          "",
-          `🚀 جاري رفع: <b>كاميرا ${camName}${partLabel}</b>`,
-        ].join("\n")
-      );
-
-      const header = [
-        `📹 <b>كاميرا ${camName} — ملخص الحركة${partLabel}</b>`,
-        `📅 اليوم: <b>${dateLabel}</b> | 🎬 ${chunk.length} لقطة | ⏱ المدة: ${formatOffset(totalSec)}`,
-        "",
-        "<b>⏱ التايم لاين (اضغط على التوقيت للانتقال مباشرة):</b>",
-      ].join("\n");
-
-      const fullCaption = `${header}\n${timelineLines.join("\n")}`;
-
-      if (fullCaption.length <= 1024) {
-        const sent = await sendTelegramVideo(mergedPath, fullCaption);
-        if (sent) totalVideosSent++;
-      } else {
-        const shortCaption = [
-          `📹 <b>كاميرا ${camName} — ملخص الحركة${partLabel}</b>`,
-          `📅 اليوم: <b>${dateLabel}</b> | 🎬 ${chunk.length} لقطة | ⏱ المدة: ${formatOffset(totalSec)}`,
-          "⬇️ التايم لاين الكامل في الرسالة اللي بعدها",
-        ].join("\n");
-        const sent = await sendTelegramVideo(mergedPath, shortCaption);
-        if (sent) totalVideosSent++;
-
-        // Send full timeline in chunks if needed (Telegram msg limit 4096)
-        let msgBuf = `⏱ <b>تايم لاين كاميرا ${camName} (${dateLabel}${partLabel}):</b>\n`;
-        for (const line of timelineLines) {
-          if (msgBuf.length + line.length + 2 > 3900) {
-            await sendTelegramMessage(msgBuf);
-            msgBuf = "";
-          }
-          msgBuf += line + "\n";
-        }
-        if (msgBuf.trim()) await sendTelegramMessage(msgBuf);
-      }
-    }
-  }
+  await uploadChain;
 
   await editTelegramMessage(
     statusMsgId,
     [
       `✅ <b>تم إرسال كل تسجيلات الحركة ليوم ${dateLabel} بنجاح!</b>`,
       camSummaryLine,
+      trimNote,
+      `📥 لقطات تم تحميلها: <b>${downloadedOk} / ${specs.length}</b>`,
       `📤 إجمالي الفيديوهات المدمجة المرسلة: <b>${totalVideosSent}</b>`,
     ].join("\n")
   );

@@ -148,8 +148,10 @@ int main(int argc, char* argv[]) {
 
         std::cout << "[P2P] (" << currentIndex << "/" << totalClips << ") Downloading ch" << channel
                   << " [" << startTs << " -> " << endTs << "] (" << duration << "s)\n";
-        std::string cmd = "ffmpeg -hide_banner -loglevel error -y -fflags +genpts -rtsp_transport tcp -i \"" + fullUrl +
-                          "\" -c:v copy -c:a aac -b:a 64k -movflags +faststart -t " + std::to_string(duration + 2) +
+        long long timeoutSec = std::max(45LL, duration * 3 + 30);
+        std::string cmd = "timeout " + std::to_string(timeoutSec) +
+                          " ffmpeg -hide_banner -loglevel error -y -fflags +genpts -rtsp_transport tcp -i \"" + fullUrl +
+                          "\" -c:v copy -c:a aac -b:a 64k -movflags +faststart -t " + std::to_string(duration + 1) +
                           " \"" + outPath + "\"";
         int rc = std::system(cmd.c_str());
         long long sz = getFileSize(outPath);
