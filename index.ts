@@ -15,10 +15,10 @@ const CHANNELS = (process.env.UNIEASE_CHANNELS || "1,2")
   .filter((c) => Number.isFinite(c) && c > 0);
 const TARGET_DATE_INPUT = (process.env.UNIEASE_TARGET_DATE || "").trim();
 const TZ_OFFSET_HOURS = Number(process.env.UNIEASE_TZ_OFFSET_HOURS || "2"); // Africa/Cairo = UTC+2
-const TRIM_TAIL_SEC = Number(process.env.UNIEASE_TRIM_TAIL_SEC || "45"); // Trim empty XVR post-record tail
+const TRIM_TAIL_SEC = Number(process.env.UNIEASE_TRIM_TAIL_SEC || "45");
 const MIN_CLIP_SEC = Number(process.env.UNIEASE_MIN_CLIP_SEC || "15");
-const MAX_CLIP_SEC = Number(process.env.UNIEASE_MAX_CLIP_SEC || "0"); // 0 = no cap
-const MAX_CHUNK_BYTES = 40 * 1024 * 1024; // Flush & send to Telegram as soon as chunk hits ~40MB (under 50MB limit)
+const MAX_CLIP_SEC = Number(process.env.UNIEASE_MAX_CLIP_SEC || "0");
+const MAX_CHUNK_BYTES = 40 * 1024 * 1024; // Safely below Telegram's 50MB Bot API limit
 
 const CAMERA_NAMES: Record<number, string> = {
   1: "البوابة",
@@ -76,6 +76,16 @@ interface ClipItem {
   durationSec: number;
 }
 
+type InlineKeyboard = { inline_keyboard: Array<Array<{ text: string; callback_data: string }>> };
+
+const MENU_BUTTON: InlineKeyboard = {
+  inline_keyboard: [[{ text: "📋 القائمة الرئيسية / طلب يوم آخر", callback_data: "menu" }]],
+};
+
+const RUNNING_BUTTONS: InlineKeyboard = {
+  inline_keyboard: [[{ text: "🛑 إيقاف التحميل", callback_data: "cancel" }]],
+};
+
 function computeDownloadEnd(seg: RecordSegment): number {
   const rawDur = Math.max(1, seg.endTime - seg.startTime);
   let effectiveDur = TRIM_TAIL_SEC > 0 ? Math.max(MIN_CLIP_SEC, rawDur - TRIM_TAIL_SEC) : rawDur;
@@ -106,6 +116,15 @@ function getTargetDateWindow(): { dateLabel: string; startTime: number; endTime:
   };
 }
 
+function formatLocal12h(unixSec: number): string {
+  const local = new Date(unixSec * 1000 + TZ_OFFSET_HOURS * 3600 * 1000);
+  const h24 = local.getUTCHours();
+  const m = String(local.getUTCMinutes()).padStart(2, "0");
+  const period = h24 >= 12 ? "م" : "ص";
+  const h12 = h24 % 12 === 0 ? 12 : h24 % 12;
+  return `${String(h12).padStart(2, "0")}:${m} ${period}`;
+}
+
 function formatLocalHMS(unixSec: number): string {
   const local = new Date(unixSec * 1000 + TZ_OFFSET_HOURS * 3600 * 1000);
   return local.toISOString().slice(11, 19);
@@ -117,7 +136,7 @@ function formatOffset(secFloat: number): string {
   const m = Math.floor((total % 3600) / 60);
   const s = total % 60;
   if (h > 0) {
-    return `${String(h).padStart(2, "0")}:${String(m).padStart(2, "0")}:${String(s).padStart(2, "0")}`;
+    return `${h}:${String(m).padStart(2, "0")}:${String(s).padStart(2, "0")}`;
   }
   return `${String(m).padStart(2, "0")}:${String(s).padStart(2, "0")}`;
 }
@@ -147,16 +166,23 @@ async function apiPost<T>(baseUrl: string, path: string, body: Record<string, un
   return res.json() as Promise<T>;
 }
 
-async function sendTelegramMessage(text: string): Promise<number | null> {
+async function sendTelegramMessage(
+  text: string,
+  opts?: { replyToMessageId?: number | null; replyMarkup?: InlineKeyboard }
+): Promise<number | null> {
   if (!TELEGRAM_BOT_TOKEN || !TELEGRAM_CHAT_ID) return null;
+  const payload: Record<string, unknown> = {
+    chat_id: TELEGRAM_CHAT_ID,
+    text,
+    parse_mode: "HTML",
+  };
+  if (opts?.replyToMessageId) payload.reply_to_message_id = opts.replyToMessageId;
+  if (opts?.replyMarkup) payload.reply_markup = opts.replyMarkup;
+
   const res = await fetch(`https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/sendMessage`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({
-      chat_id: TELEGRAM_CHAT_ID,
-      text,
-      parse_mode: "HTML",
-    }),
+    body: JSON.stringify(payload),
   });
   if (!res.ok) {
     console.warn(`Telegram sendMessage failed: ${await res.text()}`);
@@ -166,17 +192,24 @@ async function sendTelegramMessage(text: string): Promise<number | null> {
   return data.result?.message_id ?? null;
 }
 
-async function editTelegramMessage(messageId: number | null, text: string): Promise<void> {
+async function editTelegramMessage(
+  messageId: number | null,
+  text: string,
+  replyMarkup?: InlineKeyboard
+): Promise<void> {
   if (!messageId || !TELEGRAM_BOT_TOKEN || !TELEGRAM_CHAT_ID) return;
+  const payload: Record<string, unknown> = {
+    chat_id: TELEGRAM_CHAT_ID,
+    message_id: messageId,
+    text,
+    parse_mode: "HTML",
+  };
+  if (replyMarkup) payload.reply_markup = replyMarkup;
+
   const res = await fetch(`https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/editMessageText`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({
-      chat_id: TELEGRAM_CHAT_ID,
-      message_id: messageId,
-      text,
-      parse_mode: "HTML",
-    }),
+    body: JSON.stringify(payload),
   });
   if (!res.ok) {
     const errText = await res.text();
@@ -186,13 +219,22 @@ async function editTelegramMessage(messageId: number | null, text: string): Prom
   }
 }
 
-async function sendTelegramVideo(filePath: string, caption: string): Promise<boolean> {
-  if (!TELEGRAM_BOT_TOKEN || !TELEGRAM_CHAT_ID) return false;
+async function sendTelegramVideo(
+  filePath: string,
+  caption: string,
+  durationSec: number,
+  replyMarkup?: InlineKeyboard
+): Promise<number | null> {
+  if (!TELEGRAM_BOT_TOKEN || !TELEGRAM_CHAT_ID) return null;
   const form = new FormData();
   form.append("chat_id", TELEGRAM_CHAT_ID);
   form.append("caption", caption.slice(0, 1024));
   form.append("parse_mode", "HTML");
   form.append("supports_streaming", "true");
+  form.append("duration", String(Math.max(1, Math.round(durationSec))));
+  if (replyMarkup) {
+    form.append("reply_markup", JSON.stringify(replyMarkup));
+  }
   form.append("video", Bun.file(filePath));
 
   const res = await fetch(`https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/sendVideo`, {
@@ -201,9 +243,10 @@ async function sendTelegramVideo(filePath: string, caption: string): Promise<boo
   });
   if (!res.ok) {
     console.warn(`Telegram sendVideo failed for ${filePath}: ${await res.text()}`);
-    return false;
+    return null;
   }
-  return true;
+  const data = (await res.json()) as { ok?: boolean; result?: { message_id?: number } };
+  return data.result?.message_id ?? null;
 }
 
 async function probeDuration(filePath: string, fallbackSec: number): Promise<number> {
@@ -235,13 +278,15 @@ async function mergeChunkWithChapters(
   for (const clip of chunk) {
     const startMs = Math.floor(offsetSec * 1000);
     const endMs = Math.floor((offsetSec + clip.durationSec) * 1000);
-    const realStart = formatLocalHMS(clip.seg.startTime);
-    const realEnd = formatLocalHMS(clip.seg.endTime);
+    const realStart24 = formatLocalHMS(clip.seg.startTime);
+    const realEnd24 = formatLocalHMS(clip.seg.endTime);
+    const realStart12 = formatLocal12h(clip.seg.startTime);
     const durSec = Math.round(clip.durationSec);
-    const title = `${realStart} -> ${realEnd} (${durSec}s)`;
+    const title = `${realStart24} -> ${realEnd24} (${durSec}s)`;
 
     metaLines.push("[CHAPTER]", "TIMEBASE=1/1000", `START=${startMs}`, `END=${endMs}`, `title=${title}`);
-    timelineLines.push(`${formatOffset(offsetSec)} — ${realStart} → ${realEnd} (${durSec}s)`);
+    // Telegram Quick-Jump requires plain MM:SS (or H:MM:SS) separated by space, NOT inside <code> tags!
+    timelineLines.push(`${formatOffset(offsetSec)} ▫️ ${realStart12} (${durSec}ث)`);
 
     offsetSec += clip.durationSec;
   }
@@ -305,7 +350,7 @@ async function main() {
   const devJson = (await devRes.json()) as { result: number; description: string; data?: CloudDevice[] };
   const devices = devJson.data || [];
   if (devices.length === 0) {
-    await sendTelegramMessage(`⚠️ مفيش أجهزة متسجلة على حساب UniEase ليوم (${dateLabel}).`);
+    await sendTelegramMessage(`⚠️ مفيش أجهزة متسجلة على حساب UniEase ليوم (${dateLabel}).`, { replyMarkup: MENU_BUTTON });
     return;
   }
 
@@ -345,13 +390,13 @@ async function main() {
     });
   }
 
-  console.log(
-    `   Smart Trim reduced total video from ${(totalRawSec / 60).toFixed(1)}m -> ${(totalTrimmedSec / 60).toFixed(1)}m!`
-  );
+  console.log(`   Smart Trim reduced total video from ${(totalRawSec / 60).toFixed(1)}m -> ${(totalTrimmedSec / 60).toFixed(1)}m!`);
 
   if (specs.length === 0) {
     const names = CHANNELS.map(getCameraName).join(" و ");
-    await sendTelegramMessage(`📹 <b>ملخص الحركة (${dateLabel})</b>\nمفيش أي حركة اتسجلت على (${names}).`);
+    await sendTelegramMessage(`📹 <b>ملخص الحركة (${dateLabel})</b>\nمفيش أي حركة اتسجلت على (${names}).`, {
+      replyMarkup: MENU_BUTTON,
+    });
     return;
   }
 
@@ -360,20 +405,20 @@ async function main() {
   }
 
   const camSummaryLine = CHANNELS.map((ch) => `📹 ${getCameraName(ch)}: <b>${countsByChannel[ch] || 0}</b> لقطة`).join(" | ");
-  const trimNote = `⚡ تم اختصار الفراغ: ${(totalRawSec / 60).toFixed(0)} دقيقة ← <b>${(totalTrimmedSec / 60).toFixed(0)} دقيقة</b>`;
+  const trimNote = `⚡ اختصار الفراغ: ${(totalRawSec / 60).toFixed(0)} دقيقة ← <b>${(totalTrimmedSec / 60).toFixed(0)} دقيقة</b>`;
 
   const statusMsgId = await sendTelegramMessage(
     [
-      `⏳ <b>جاري تحميل وإرسال فيديوهات الحركة ليوم ${dateLabel}</b>`,
+      `⏳ <b>جاري تحميل وإرسال تسجيلات يوم ${dateLabel}</b>`,
       camSummaryLine,
       trimNote,
       "",
       `<code>${renderProgressBar(0, specs.length)}</code>`,
-      `📥 تم تحميل: <b>0 / ${specs.length}</b> لقطة | 📤 تم إرسال: <b>0</b> فيديو`,
-    ].join("\n")
+      `📥 تم تحميل: <b>0 / ${specs.length}</b> لقطة | 📤 مرسل: <b>0</b> فيديو`,
+    ].join("\n"),
+    { replyMarkup: RUNNING_BUTTONS }
   );
 
-  // Streaming upload queue: merges and sends chunks to Telegram in chronological order while downloads keep running!
   let uploadChain: Promise<void> = Promise.resolve();
   let totalVideosSent = 0;
   const partCounterByChannel: Record<number, number> = {};
@@ -401,37 +446,42 @@ async function main() {
       }
 
       const header = [
-        `📹 <b>كاميرا ${camName} — ملخص الحركة (جزء ${partNum})</b>`,
-        `📅 اليوم: <b>${dateLabel}</b> | 🎬 ${chunk.length} لقطة | ⏱ المدة: ${formatOffset(totalSec)}`,
+        `📹 <b>كاميرا ${camName} — جزء ${partNum}</b>`,
+        `📅 ${dateLabel} | 🎬 ${chunk.length} لقطة | ⏱ ${formatOffset(totalSec)}`,
+        `👇 اضغط على أي توقيت للانتقال مباشرة:`,
         "",
-        "<b>⏱ التايم لاين (اضغط على التوقيت للانتقال مباشرة):</b>",
       ].join("\n");
 
-      const fullCaption = `${header}\n${timelineLines.join("\n")}`;
-
-      if (fullCaption.length <= 1024) {
-        const sent = await sendTelegramVideo(mergedPath, fullCaption);
-        if (sent) totalVideosSent++;
-      } else {
-        const shortCaption = [
-          `📹 <b>كاميرا ${camName} — ملخص الحركة (جزء ${partNum})</b>`,
-          `📅 اليوم: <b>${dateLabel}</b> | 🎬 ${chunk.length} لقطة | ⏱ المدة: ${formatOffset(totalSec)}`,
-          "⬇️ التايم لاين الكامل في الرسالة اللي بعدها",
-        ].join("\n");
-        const sent = await sendTelegramVideo(mergedPath, shortCaption);
-        if (sent) totalVideosSent++;
-
-        let msgBuf = `⏱ <b>تايم لاين كاميرا ${camName} (${dateLabel} — جزء ${partNum}):</b>\n`;
-        for (const line of timelineLines) {
-          if (msgBuf.length + line.length + 2 > 3900) {
-            await sendTelegramMessage(msgBuf);
-            msgBuf = "";
-          }
-          msgBuf += line + "\n";
+      // Pack as many clickable Quick-Jump timestamps as possible directly inside the video caption (<= 1024 chars)
+      let caption = header;
+      const overflowLines: string[] = [];
+      for (const line of timelineLines) {
+        if (overflowLines.length === 0 && caption.length + line.length + 1 <= 1020) {
+          caption += line + "\n";
+        } else {
+          overflowLines.push(line);
         }
-        if (msgBuf.trim()) await sendTelegramMessage(msgBuf);
       }
-      console.log(`   [STREAM-SEND] Sent كاميرا ${camName} part ${partNum} to Telegram!`);
+
+      const videoMsgId = await sendTelegramVideo(mergedPath, caption.trim(), totalSec, MENU_BUTTON);
+      if (videoMsgId) {
+        totalVideosSent++;
+        // If there are overflow lines, send them as a DIRECT REPLY to the video so Telegram STILL makes timestamps clickable!
+        if (overflowLines.length > 0) {
+          let msgBuf = `⏱ <b>تكملة تايم لاين ${camName} (جزء ${partNum}):</b>\n`;
+          for (const line of overflowLines) {
+            if (msgBuf.length + line.length + 2 > 3900) {
+              await sendTelegramMessage(msgBuf.trim(), { replyToMessageId: videoMsgId });
+              msgBuf = "";
+            }
+            msgBuf += line + "\n";
+          }
+          if (msgBuf.trim()) {
+            await sendTelegramMessage(msgBuf.trim(), { replyToMessageId: videoMsgId });
+          }
+        }
+        console.log(`   [STREAM-SEND] Sent كاميرا ${camName} part ${partNum} (msg_id=${videoMsgId})!`);
+      }
     });
   }
 
@@ -479,7 +529,6 @@ async function main() {
         const status = parts[4]?.trim();
         const spec = specs[current - 1];
 
-        // If we switched from previous camera to a new camera, flush previous camera's remaining clips immediately!
         if (activeChannel !== 0 && activeChannel !== ch) {
           enqueueFlushChannel(activeChannel);
         }
@@ -513,7 +562,7 @@ async function main() {
           await editTelegramMessage(
             statusMsgId,
             [
-              `⏳ <b>جاري تحميل وإرسال فيديوهات الحركة ليوم ${dateLabel}</b>`,
+              `⏳ <b>جاري تحميل وإرسال تسجيلات يوم ${dateLabel}</b>`,
               camSummaryLine,
               trimNote,
               "",
@@ -523,7 +572,8 @@ async function main() {
               ch > 0 ? `🎥 الكاميرا الحالية: <b>${getCameraName(ch)}</b>` : "",
             ]
               .filter(Boolean)
-              .join("\n")
+              .join("\n"),
+            RUNNING_BUTTONS
           );
         }
       } else if (line.trim()) {
@@ -533,7 +583,6 @@ async function main() {
   }
   await dlProc.exited;
 
-  // Flush all remaining buffered clips for every camera
   for (const ch of CHANNELS) {
     enqueueFlushChannel(ch);
   }
@@ -541,7 +590,7 @@ async function main() {
   await editTelegramMessage(
     statusMsgId,
     [
-      `📤 <b>خلص التحميل (${downloadedOk}/${specs.length}) — جاري رفع آخر الأجزاء لتليجرام ليوم ${dateLabel}...</b>`,
+      `📤 <b>خلص التحميل (${downloadedOk}/${specs.length}) — جاري رفع آخر الأجزاء ليوم ${dateLabel}...</b>`,
       camSummaryLine,
       `<code>${renderProgressBar(specs.length, specs.length)}</code>`,
     ].join("\n")
@@ -557,7 +606,8 @@ async function main() {
       trimNote,
       `📥 لقطات تم تحميلها: <b>${downloadedOk} / ${specs.length}</b>`,
       `📤 إجمالي الفيديوهات المدمجة المرسلة: <b>${totalVideosSent}</b>`,
-    ].join("\n")
+    ].join("\n"),
+    MENU_BUTTON
   );
 
   console.log("All cameras processed and sent to Telegram!");
@@ -565,6 +615,8 @@ async function main() {
 
 main().catch(async (err) => {
   console.error(err);
-  await sendTelegramMessage(`❌ حصل خطأ أثناء سحب تسجيلات الكاميرات:\n<code>${String(err).slice(0, 500)}</code>`);
+  await sendTelegramMessage(`❌ حصل خطأ أثناء سحب تسجيلات الكاميرات:\n<code>${String(err).slice(0, 500)}</code>`, {
+    replyMarkup: MENU_BUTTON,
+  });
   process.exit(1);
 });
