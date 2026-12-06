@@ -1,0 +1,7 @@
+.env
+decompiled/
+xapk/
+downloads/
+node_modules/
+sdk/
+p2p-downloader

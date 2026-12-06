@@ -1,0 +1,50 @@
+name: Sync Daily Motion Records
+
+on:
+  schedule:
+    # Runs daily at 00:30 Cairo time (22:30 UTC) for the completed day
+    - cron: "30 22 * * *"
+  workflow_dispatch:
+    inputs:
+      target_date:
+        description: "Target date YYYY-MM-DD (Cairo time). Leave empty for yesterday."
+        required: false
+        default: ""
+      channels:
+        description: "Comma-separated camera channels (e.g. 1,2)"
+        required: false
+        default: "1,2"
+
+jobs:
+  fetch-motion-records:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+
+      - name: Install ffmpeg & g++
+        run: sudo apt-get update && sudo apt-get install -y ffmpeg g++
+
+      - name: Fetch Uniview NetDEVSDK Linux64
+        run: git clone --depth 1 https://github.com/ycf0123/NETDEVSDK_Linux64_V2.3.git ./sdk
+
+      - name: Compile P2P Downloader
+        run: g++ -O2 -std=c++17 p2p_downloader.cpp -I./sdk/include -L./sdk/lib -Wl,-rpath,'$ORIGIN/sdk/lib' -Wl,-rpath-link,./sdk/lib -lNetDEVSDK -lpthread -o p2p-downloader
+
+      - name: Run UniEase Daily Motion Merger
+        env:
+          UNIEASE_BASE_URL: ${{ vars.UNIEASE_BASE_URL || 'https://global.ezcloud.uniview.com' }}
+          UNIEASE_EMAIL: ${{ secrets.UNIEASE_EMAIL }}
+          UNIEASE_PASSWORD: ${{ secrets.UNIEASE_PASSWORD }}
+          UNIEASE_DEVICE_PASSWORD: ${{ secrets.UNIEASE_DEVICE_PASSWORD }}
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          UNIEASE_TARGET_DATE: ${{ inputs.target_date || '' }}
+          UNIEASE_CHANNELS: ${{ inputs.channels || '1,2' }}
+          UNIEASE_TZ_OFFSET_HOURS: "2"
+          OUTPUT_DIR: ./downloads
+        run: bun run start
