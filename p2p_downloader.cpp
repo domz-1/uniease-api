@@ -34,6 +34,9 @@ static std::string urlEncode(const std::string& value) {
 }
 
 int main(int argc, char* argv[]) {
+    std::cout << std::unitbuf;
+    std::cerr << std::unitbuf;
+
     if (argc < 7) {
         std::cerr << "Usage: " << argv[0]
                   << " <cloud_url> <email> <cloud_password> <device_name> <device_password> <ch:start:end:out.mp4> [...]\n";
@@ -90,14 +93,17 @@ int main(int argc, char* argv[]) {
 
     std::string encodedPass = urlEncode(devicePassword);
     int successCount = 0;
+    int totalClips = argc - 6;
 
     for (int i = 6; i < argc; i++) {
+        int currentIndex = i - 5;
         std::string spec = argv[i];
         auto p1 = spec.find(':');
         auto p2 = (p1 == std::string::npos) ? std::string::npos : spec.find(':', p1 + 1);
         auto p3 = (p2 == std::string::npos) ? std::string::npos : spec.find(':', p2 + 1);
         if (p1 == std::string::npos || p2 == std::string::npos || p3 == std::string::npos) {
             std::cerr << "[P2P] Invalid segment spec: " << spec << "\n";
+            std::cout << "PROGRESS:" << currentIndex << ":" << totalClips << ":0:fail\n";
             continue;
         }
 
@@ -123,6 +129,7 @@ int main(int argc, char* argv[]) {
         if (!NETDEV_GetReplayUrl_V30(devHandle, &cond, replayUrl) || replayUrl[0] == '\0') {
             std::cerr << "[P2P] NETDEV_GetReplayUrl_V30 failed for ch" << channel << " [" << startTs << "-" << endTs
                       << "], err=" << NETDEV_GetLastError() << "\n";
+            std::cout << "PROGRESS:" << currentIndex << ":" << totalClips << ":" << channel << ":fail\n";
             continue;
         }
 
@@ -131,7 +138,8 @@ int main(int argc, char* argv[]) {
             fullUrl = "rtsp://admin:" + encodedPass + "@" + fullUrl.substr(7);
         }
 
-        std::cout << "[P2P] Downloading ch" << channel << " [" << startTs << " -> " << endTs << "] (" << duration << "s) -> " << outPath << "\n";
+        std::cout << "[P2P] (" << currentIndex << "/" << totalClips << ") Downloading ch" << channel
+                  << " [" << startTs << " -> " << endTs << "] (" << duration << "s)\n";
         std::string cmd = "ffmpeg -hide_banner -loglevel error -y -fflags +genpts -rtsp_transport tcp -i \"" + fullUrl +
                           "\" -c:v copy -c:a aac -b:a 64k -movflags +faststart -t " + std::to_string(duration + 2) +
                           " \"" + outPath + "\"";
@@ -140,8 +148,10 @@ int main(int argc, char* argv[]) {
         if (rc == 0 && sz > 1024) {
             std::cout << "[P2P] Saved " << outPath << " (" << sz << " bytes)\n";
             successCount++;
+            std::cout << "PROGRESS:" << currentIndex << ":" << totalClips << ":" << channel << ":ok\n";
         } else {
             std::cerr << "[P2P] Failed segment " << outPath << " (rc=" << rc << ", size=" << sz << ")\n";
+            std::cout << "PROGRESS:" << currentIndex << ":" << totalClips << ":" << channel << ":fail\n";
         }
     }
 
