@@ -14,6 +14,10 @@ on:
         description: "Comma-separated camera channels (e.g. 1,2)"
         required: false
         default: "1,2"
+      stream_index:
+        description: "Stream quality: 1 = Sub-stream (saves ~75% data), 0 = Main-stream (HD)"
+        required: false
+        default: "1"
 
 jobs:
   fetch-motion-records:
@@ -45,6 +49,7 @@ jobs:
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
           UNIEASE_TARGET_DATE: ${{ inputs.target_date || '' }}
           UNIEASE_CHANNELS: ${{ inputs.channels || '1,2' }}
+          UNIEASE_STREAM_INDEX: ${{ inputs.stream_index || '1' }}
           UNIEASE_TZ_OFFSET_HOURS: "2"
           OUTPUT_DIR: ./downloads
         run: bun run start

@@ -92,6 +92,8 @@ int main(int argc, char* argv[]) {
     std::cout << "[P2P] Connected to XVR!\n";
 
     std::string encodedPass = urlEncode(devicePassword);
+    const char* streamEnv = std::getenv("UNIEASE_STREAM_INDEX");
+    int preferredStream = streamEnv ? std::atoi(streamEnv) : 1; // 1 = Sub-stream (bandwidth saver), 0 = Main-stream
     int successCount = 0;
     int totalClips = argc - 6;
 
@@ -122,11 +124,17 @@ int main(int argc, char* argv[]) {
         cond.dwFileType = NETDEV_TYPE_STORE_TYPE_ALL;
         cond.dwDownloadSpeed = NETDEV_DOWNLOAD_SPEED_FOUR;
         cond.dwStreamMode = 0;
-        cond.dwStreamIndex = 0;
+        cond.dwStreamIndex = preferredStream;
         cond.dwRecordLocation = 0;
 
         char replayUrl[1024] = {0};
         if (!NETDEV_GetReplayUrl_V30(devHandle, &cond, replayUrl) || replayUrl[0] == '\0') {
+            if (preferredStream != 0) {
+                cond.dwStreamIndex = 0;
+                NETDEV_GetReplayUrl_V30(devHandle, &cond, replayUrl);
+            }
+        }
+        if (replayUrl[0] == '\0') {
             std::cerr << "[P2P] NETDEV_GetReplayUrl_V30 failed for ch" << channel << " [" << startTs << "-" << endTs
                       << "], err=" << NETDEV_GetLastError() << "\n";
             std::cout << "PROGRESS:" << currentIndex << ":" << totalClips << ":" << channel << ":fail\n";
